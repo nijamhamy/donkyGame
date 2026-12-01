@@ -27,7 +27,7 @@ const RESOLVE_DELAY = 1200;
 const createShuffledDeck = () => {
     const suits = ["Spades", "Hearts", "Clubs", "Diamonds"];
     const symbols = { Spades: "♠", Hearts: "♥", Clubs: "♣", Diamonds: "♦" };
-    const ranks = ["2","3","4","5","6","7","8","9","10","J","Q","K","A"];
+    const ranks = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
     const deck = [];
     suits.forEach(suit => {
         const color = (suit === "Spades" || suit === "Clubs") ? "black" : "#e0115f";
@@ -742,6 +742,251 @@ io.on("connection", (socket) => {
         }
     });
 });
+// ═══════════════════════════════════════════════════════════════
+//  ONLINE MATCHMAKING + EMOJI REACTIONS  (ADD-ON — existing code untouched)
+// ═══════════════════════════════════════════════════════════════
+const MM = {
+    TEAM_SIZE: 4,
+    HUMAN_WAIT_MS: 15000,     // humans-க்கு காத்திருக்கும் நேரம்
+    BOT_FILL_STEP_MS: 900,    // ஒவ்வொரு AI சேரும் இடைவெளி
+    START_DELAY_MS: 1200,     // நிரம்பியதும் தொடங்கும் முன் தாமதம்
+    MIN_JOIN_WINDOW_MS: 3000  // இதற்குக் குறைவாக மிச்சமிருந்தால் அந்த லாபியில் சேர்க்க மாட்டோம்
+};
+const EMOJI_ALLOWED = ['😂', '😎', '😡', '😭', '👏', '🔥', '🤝', '🫏'];
+const EMOJI_COOLDOWN_MS = 3000;
 
+// 30 பெயர்கள் x 5 வடிவங்கள் = 150 AI பெயர்கள்
+const _firstNames = ['Arun', 'Kavin', 'Rahul', 'Priya', 'Sana', 'Liam', 'Noah', 'Aarav', 'Mei', 'Yuki',
+    'Omar', 'Zara', 'Diego', 'Sofia', 'Ivan', 'Nina', 'Kofi', 'Amara', 'Hiro', 'Chen',
+    'Ravi', 'Meera', 'Ali', 'Fatima', 'Lucas', 'Emma', 'Raj', 'Anu', 'Karan', 'Divya'];
+const _tails = ['', '_07', 'X', '_pro', '99'];
+const BOT_NAME_POOL = _firstNames.flatMap(n => _tails.map(t => n + t));
+
+const lobbies = {};       // lobbyId -> { id, members, bots, deadline, timers, filling, started }
+const socketLobby = {};   // socketId -> lobbyId
+const _emojiLast = {};    // socketId -> last emoji timestamp
+
+const shuffleArr = (arr) => {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+};
+
+function newRoomId() {
+    let id;
+    do { id = Math.random().toString(36).substring(2, 8).toUpperCase(); } while (rooms[id]);
+    return id;
+}
+
+function lobbySnapshot(l) {
+    return {
+        remainingMs: Math.max(0, l.deadline - Date.now()),
+        needed: MM.TEAM_SIZE,
+        slots: [
+            ...l.members.map(m => ({ name: m.name, isBot: false })),
+            ...l.bots.map(b => ({ name: b.name, isBot: true }))
+        ]
+    };
+}
+
+function broadcastLobby(l) {
+    const snap = lobbySnapshot(l);
+    l.members.forEach(m => io.to(m.id).emit('mmStatus', snap));
+}
+
+function destroyLobby(l) {
+    l.timers.forEach(clearTimeout);
+    l.timers = [];
+    delete lobbies[l.id];
+}
+
+function removeFromLobby(socketId) {
+    const lid = socketLobby[socketId];
+    delete socketLobby[socketId];
+    const l = lid && lobbies[lid];
+    if (!l || l.started) return;
+    l.members = l.members.filter(m => m.id !== socketId);
+    if (l.members.length === 0) { destroyLobby(l); return; }
+    broadcastLobby(l);
+}
+
+// ---- same as the 'startGame' handler, but callable internally ----
+function startMatchInternal(roomId) {
+    const room = rooms[roomId];
+    if (!room) return;
+    resetRoomState(room);
+    room.gameStarted = true;
+    _humanWatchdogTokens[roomId] = {};
+
+    const deck = createShuffledDeck();
+    let starterId = null;
+    room.players.forEach((player, i) => {
+        player.hand = sortHandBySuitAndValue(deck.slice(i * 13, (i + 1) * 13));
+        player.handCount = 13;
+        if (player.hand.some(c => c.symbol === '♠' && c.label === 'A')) starterId = player.id;
+    });
+    room.currentTurn = starterId || room.players[0].id;
+
+    io.to(roomId).emit('gameStarted', { currentTurn: room.currentTurn, players: publicPlayers(room) });
+    // gameStarted-க்குப் பிறகு கார்டுகளை அனுப்புகிறோம் (client reset ஆனபின் சரியாக சேரும்)
+    room.players.forEach(p => { if (!p.isBot) io.to(p.id).emit('yourCards', p.hand); });
+
+    giveTurnTo(roomId, room.currentTurn);
+    startRoomWatchdogSweep(roomId);
+}
+
+function startBotEmojiChatter(roomId) {
+    const timer = setInterval(() => {
+        const r = rooms[roomId];
+        if (!r || !r.gameStarted) { clearInterval(timer); return; }
+        if (Math.random() < 0.55) return;
+        const bots = r.players.filter(p => p.isBot);
+        if (!bots.length) return;
+        const b = bots[Math.floor(Math.random() * bots.length)];
+        io.to(roomId).emit('emojiReceived', {
+            fromId: b.id, name: b.name,
+            emoji: EMOJI_ALLOWED[Math.floor(Math.random() * EMOJI_ALLOWED.length)], ts: Date.now()
+        });
+    }, 9000);
+}
+
+function launchLobby(l) {
+    if (l.started || !lobbies[l.id]) return;
+    if (l.members.length === 0) { destroyLobby(l); return; }
+    l.started = true;
+    l.timers.forEach(clearTimeout);
+
+    const roomId = newRoomId();
+    const humans = l.members.map((m, i) => ({
+        id: m.id, clientId: m.clientId, name: m.name, host: i === 0,
+        isBot: false, hand: [], handCount: 0, isConnected: true
+    }));
+    const bots = l.bots.map(b => ({
+        id: b.id, name: b.name, isBot: true, hand: [], handCount: 13, isConnected: true
+    }));
+
+    rooms[roomId] = {
+        players: shuffleArr([...humans, ...bots]),   // இருக்கை வரிசை random
+        gameStarted: false, resolving: false,
+        table: [], winners: [], discardedPile: [],
+        missingCards: {}, recentLeadSuits: [],
+        loadedPlayerId: null, lastRoundType: null, currentTurn: null,
+        quick: true
+    };
+
+    l.members.forEach(m => {
+        io.sockets.sockets.get(m.id)?.join(roomId);
+        delete socketLobby[m.id];
+        io.to(m.id).emit('mmMatched', { roomId });
+    });
+    delete lobbies[l.id];
+
+    const room = rooms[roomId];
+    io.to(roomId).emit('roomState', { roomId, players: publicPlayers(room) });
+    startMatchInternal(roomId);
+    if (bots.length) startBotEmojiChatter(roomId);
+}
+
+function fillWithBots(l) {
+    if (!lobbies[l.id] || l.filling || l.started) return;
+    l.filling = true;
+    const used = new Set(l.members.map(m => m.name));
+    const pool = shuffleArr(BOT_NAME_POOL).filter(n => !used.has(n));
+
+    const addNext = () => {
+        if (!lobbies[l.id] || l.started) return;
+        if (l.members.length + l.bots.length >= MM.TEAM_SIZE) {
+            l.timers.push(setTimeout(() => launchLobby(l), MM.START_DELAY_MS));
+            return;
+        }
+        l.bots.push({ id: `bot-${Math.random().toString(36).substr(2, 5)}`, name: pool.pop() });
+        broadcastLobby(l);
+        l.timers.push(setTimeout(addNext, MM.BOT_FILL_STEP_MS));
+    };
+    addNext();
+}
+
+io.on('connection', (socket) => {
+    const handshakeClientId = socket.handshake.auth?.clientId || null;
+
+    // ---------- FIND MATCH ----------
+    socket.on('findMatch', ({ playerName, clientId } = {}, callback) => {
+        const name = (playerName || '').trim().slice(0, 20);
+        if (!name) return callback?.({ success: false, message: 'Enter your name' });
+        if (socketLobby[socket.id]) return callback?.({ success: false, message: 'Already searching' });
+
+        const inRoom = Object.values(rooms).some(r =>
+            r.gameStarted && r.players.some(p => p.id === socket.id));
+        if (inRoom) return callback?.({ success: false, message: 'Finish your current match first' });
+
+        // நிரம்பிக்கொண்டிருக்கும் லாபி (அதிக ஆட்கள் உள்ளதற்கு முன்னுரிமை)
+        let lobby = Object.values(lobbies)
+            .filter(l => !l.filling && !l.started &&
+                l.members.length < MM.TEAM_SIZE &&
+                (l.deadline - Date.now()) > MM.MIN_JOIN_WINDOW_MS)
+            .sort((a, b) => b.members.length - a.members.length)[0];
+
+        if (!lobby) {
+            const id = 'L' + Math.random().toString(36).substring(2, 8);
+            lobby = {
+                id, members: [], bots: [], timers: [], filling: false, started: false,
+                deadline: Date.now() + MM.HUMAN_WAIT_MS
+            };
+            lobbies[id] = lobby;
+            lobby.timers.push(setTimeout(() => fillWithBots(lobby), MM.HUMAN_WAIT_MS));
+        }
+
+        lobby.members.push({ id: socket.id, name, clientId: clientId || handshakeClientId });
+        socketLobby[socket.id] = lobby.id;
+        callback?.({ success: true });
+        broadcastLobby(lobby);
+
+        // 4 மனிதர்கள் ஆனதும் உடனே தொடங்கு
+        if (lobby.members.length >= MM.TEAM_SIZE && !lobby.filling) {
+            lobby.filling = true;
+            lobby.timers.push(setTimeout(() => launchLobby(lobby), 800));
+        }
+    });
+
+    socket.on('cancelMatch', () => removeFromLobby(socket.id));
+
+    // ---------- EMOJI ----------
+    socket.on('sendEmoji', ({ roomId, emoji } = {}, callback) => {
+        const room = rooms[roomId];
+        if (!room) return callback?.({ success: false });
+        const me = room.players.find(p => p.id === socket.id);
+        if (!me) return callback?.({ success: false });
+        if (!EMOJI_ALLOWED.includes(emoji)) return callback?.({ success: false, message: 'Not allowed' });
+
+        const now = Date.now();
+        const wait = EMOJI_COOLDOWN_MS - (now - (_emojiLast[socket.id] || 0));
+        if (wait > 0) return callback?.({ success: false, retryMs: wait });
+        _emojiLast[socket.id] = now;
+
+        io.to(roomId).emit('emojiReceived', { fromId: socket.id, name: me.name, emoji, ts: now });
+        callback?.({ success: true });
+
+        // AI சில நேரம் பதில் எமோஜி அனுப்பும்
+        const bots = room.players.filter(p => p.isBot);
+        if (bots.length && Math.random() < 0.3) {
+            const b = bots[Math.floor(Math.random() * bots.length)];
+            setTimeout(() => {
+                if (!rooms[roomId]) return;
+                io.to(roomId).emit('emojiReceived', {
+                    fromId: b.id, name: b.name,
+                    emoji: EMOJI_ALLOWED[Math.floor(Math.random() * EMOJI_ALLOWED.length)], ts: Date.now()
+                });
+            }, 1200 + Math.random() * 1500);
+        }
+    });
+
+    socket.on('disconnect', () => {
+        removeFromLobby(socket.id);
+        delete _emojiLast[socket.id];
+    });
+});
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => console.log(`Server running on port ${PORT}`));
