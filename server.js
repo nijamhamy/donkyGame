@@ -859,6 +859,13 @@ function launchLobby(l) {
     l.started = true;
     l.timers.forEach(clearTimeout);
 
+    // ✅ If someone left in the last moment, fill the empty seats with AI (always 4 players)
+    while (l.members.length + l.bots.length < MM.TEAM_SIZE) {
+        const used = new Set([...l.members, ...l.bots].map(x => x.name));
+        const n = shuffleArr(BOT_NAME_POOL).find(x => !used.has(x));
+        l.bots.push({ id: `bot-${Math.random().toString(36).substr(2, 5)}`, name: n });
+    }
+
     const roomId = newRoomId();
     const humans = l.members.map((m, i) => ({
         id: m.id, clientId: m.clientId, name: m.name, host: i === 0,
@@ -869,7 +876,7 @@ function launchLobby(l) {
     }));
 
     rooms[roomId] = {
-        players: shuffleArr([...humans, ...bots]),   // இருக்கை வரிசை random
+        players: shuffleArr([...humans, ...bots]),   // random seat order
         gameStarted: false, resolving: false,
         table: [], winners: [], discardedPile: [],
         missingCards: {}, recentLeadSuits: [],
