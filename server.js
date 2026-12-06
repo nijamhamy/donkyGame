@@ -126,9 +126,27 @@ function emitGameUpdate(roomId, room) {
 function clearRoomTimers(room) {
     if (!room) return;
     if (room._sweepInterval) { clearInterval(room._sweepInterval); room._sweepInterval = null; }
+    if (room._emojiInterval) { clearInterval(room._emojiInterval); room._emojiInterval = null; }
     if (room._botTimer) { clearTimeout(room._botTimer); room._botTimer = null; }
     if (room._resolveTimer) { clearTimeout(room._resolveTimer); room._resolveTimer = null; }
+    if (room._idleCleanupTimer) { clearTimeout(room._idleCleanupTimer); room._idleCleanupTimer = null; }
     room.resolving = false;
+}
+
+const FINISHED_ROOM_TTL_MS = 5 * 60 * 1000; // Auto-clean abandoned finished rooms after 5 min
+
+function scheduleIdleRoomCleanup(roomId, delayMs = FINISHED_ROOM_TTL_MS) {
+    const room = rooms[roomId];
+    if (!room) return;
+    if (room._idleCleanupTimer) clearTimeout(room._idleCleanupTimer);
+    room._idleCleanupTimer = setTimeout(() => {
+        const r = rooms[roomId];
+        if (!r || r.gameStarted) return;
+        clearRoomTimers(r);
+        if (r._deleteTimer) { clearTimeout(r._deleteTimer); r._deleteTimer = null; }
+        delete _humanWatchdogTokens[roomId];
+        delete rooms[roomId];
+    }, delayMs);
 }
 
 function resendHandToPlayer(roomId, playerId) {
@@ -253,8 +271,10 @@ function updateWinners(roomId) {
         room.gameStarted = false;
         room.currentTurn = null;
         clearRoomTimers(room);
+        delete _humanWatchdogTokens[roomId];
         io.to(roomId).emit('winnersUpdated', room.winners);
         io.to(roomId).emit('gameFinished', { winners: room.winners, players: publicPlayers(room) });
+        scheduleIdleRoomCleanup(roomId);
     }
 }
 
@@ -404,6 +424,7 @@ function handleMove(roomId, playerId, card) {
 
             resolveLater(roomId, (r) => {
                 const trickCards = [...r.table];
+                const strikerId = trickCards[trickCards.length - 1]?.playedBy || playerId;
                 const highestLead = getHighestLeadCard(trickCards, leadSuit);
                 const loadedPlayerId = highestLead?.playedBy;
                 const loadedPlayer = r.players.find(p => p.id === loadedPlayerId);
@@ -420,12 +441,12 @@ function handleMove(roomId, playerId, card) {
                 updateWinners(roomId);
                 if (!r.gameStarted) return;
 
-                const nextTurn = resolveValidTurn(r, loadedPlayerId, playerId);
+                const nextTurn = resolveValidTurn(r, loadedPlayerId, strikerId);
                 r.currentTurn = nextTurn;
 
                 io.to(roomId).emit('strikeOccurred', {
                     winner: loadedPlayerId,
-                    loser: playerId,
+                    loser: strikerId,
                     table: trickCards,
                     nextTurn,
                     updatedHand: loadedPlayer?.hand || [],
@@ -463,8 +484,9 @@ function handleMove(roomId, playerId, card) {
             updateWinners(roomId);
             if (!r.gameStarted) return;
 
+            const lastPlayedBy = trickSnapshot[trickSnapshot.length - 1]?.playedBy || playerId;
             let nextStarter = getNextStarterFromTable(r, trickSnapshot, leadSuit);
-            nextStarter = resolveValidTurn(r, nextStarter, roundWinnerId || playerId);
+            nextStarter = resolveValidTurn(r, nextStarter, roundWinnerId || lastPlayedBy);
             r.currentTurn = nextStarter;
 
             io.to(roomId).emit('roundComplete', {
@@ -537,6 +559,7 @@ function tryRejoin(socket, roomId, playerName, clientId) {
     player.isConnected = true;
     player.disconnectedAt = null;
     if (room._deleteTimer) { clearTimeout(room._deleteTimer); room._deleteTimer = null; }
+    if (room._idleCleanupTimer) { clearTimeout(room._idleCleanupTimer); room._idleCleanupTimer = null; }
     socket.join(roomId);
     io.to(roomId).emit('playersUpdated', publicPlayers(room));
     sendFullState(socket, roomId, room);
@@ -556,11 +579,14 @@ function resetRoomState(room) {
 io.on("connection", (socket) => {
     const handshakeClientId = socket.handshake.auth?.clientId || null;
 
-    socket.on("createRoom", ({ playerName, clientId }, callback) => {
-        const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
+    socket.on("createRoom", ({ playerName, clientId } = {}, callback) => {
+        const cleanName = typeof playerName === 'string' ? playerName.trim().slice(0, 20) : '';
+        if (!cleanName) return callback?.({ success: false, message: "Enter your name" });
+
+        const roomId = newRoomId();
         rooms[roomId] = {
             players: [{
-                id: socket.id, clientId: clientId || handshakeClientId, name: playerName,
+                id: socket.id, clientId: clientId || handshakeClientId, name: cleanName,
                 host: true, isBot: false, hand: [], handCount: 0, isConnected: true
             }],
             gameStarted: false, resolving: false,
@@ -572,85 +598,99 @@ io.on("connection", (socket) => {
         callback?.(roomId);
     });
 
-    socket.on("joinRoom", ({ roomId, playerName, clientId }, callback) => {
+    socket.on("joinRoom", ({ roomId, playerName, clientId } = {}, callback) => {
         const cid = clientId || handshakeClientId;
-        const room = rooms[roomId];
+        const cleanRoomId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+        const cleanName = typeof playerName === 'string' ? playerName.trim().slice(0, 20) : '';
+        const room = rooms[cleanRoomId];
         if (!room) return callback?.({ success: false, message: "Room not found!" });
 
+        if (room._deleteTimer) { clearTimeout(room._deleteTimer); room._deleteTimer = null; }
+        if (room._idleCleanupTimer) { clearTimeout(room._idleCleanupTimer); room._idleCleanupTimer = null; }
+
         if (room.players.some(p => p.id === socket.id)) {
-            socket.join(roomId);
-            io.to(roomId).emit("playersUpdated", publicPlayers(room));
+            socket.join(cleanRoomId);
+            io.to(cleanRoomId).emit("playersUpdated", publicPlayers(room));
             return callback?.({ success: true, rejoined: true });
         }
 
-        if (tryRejoin(socket, roomId, playerName, cid)) {
+        if (tryRejoin(socket, cleanRoomId, cleanName, cid)) {
             return callback?.({ success: true, rejoined: true });
         }
 
+        if (!cleanName) return callback?.({ success: false, message: "Enter your name" });
         if (room.gameStarted) return callback?.({ success: false, message: "Game already started!" });
         if (room.players.filter(p => !p.isBot).length >= 4) {
             return callback?.({ success: false, message: "Room full!" });
         }
 
         room.players.push({
-            id: socket.id, clientId: cid, name: playerName.trim(), host: false,
+            id: socket.id, clientId: cid, name: cleanName, host: false,
             isBot: false, hand: [], handCount: 0, isConnected: true
         });
-        socket.join(roomId);
-        io.to(roomId).emit("playersUpdated", publicPlayers(room));
+        socket.join(cleanRoomId);
+        io.to(cleanRoomId).emit("playersUpdated", publicPlayers(room));
         callback?.({ success: true });
     });
 
-    socket.on("rejoinRoom", ({ roomId, playerName, clientId }, callback) => {
-        const room = tryRejoin(socket, roomId, playerName, clientId || handshakeClientId);
+    socket.on("rejoinRoom", ({ roomId, playerName, clientId } = {}, callback) => {
+        const cleanRoomId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+        const room = tryRejoin(socket, cleanRoomId, playerName, clientId || handshakeClientId);
         if (!room) return callback?.({ success: false, message: "Room not found" });
         callback?.({ success: true, gameStarted: room.gameStarted });
     });
 
-    socket.on("requestSync", ({ roomId }) => {
+    socket.on("requestSync", ({ roomId } = {}) => {
         const room = rooms[roomId];
         if (!room || !room.players.some(p => p.id === socket.id)) return;
         sendFullState(socket, roomId, room);
         if (room.gameStarted) ensureTurnProgress(roomId, room.currentTurn);
     });
 
-    socket.on("requestRoomState", ({ roomId }) => {
+    socket.on("requestRoomState", ({ roomId } = {}) => {
         const room = rooms[roomId];
         if (!room) return;
         io.to(roomId).emit("roomState", { roomId, players: publicPlayers(room) });
     });
 
-    socket.on("returnToLobby", ({ roomId }) => {
+    socket.on("returnToLobby", ({ roomId } = {}) => {
         const room = rooms[roomId];
         if (!room) return;
+        const caller = room.players.find(p => p.id === socket.id);
+        if (!caller) return;
+        if (room.gameStarted && !caller.host) return;
+
         room.gameStarted = false;
         resetRoomState(room);
-        room.players = room.players
-            .filter(p => !p.isBot)
-            .map((p, i) => ({ ...p, host: i === 0 ? true : p.host, hand: [], handCount: 0 }));
+        const humans = room.players.filter(p => !p.isBot);
+        const existingHostIdx = humans.findIndex(p => p.host);
+        const hostIdx = existingHostIdx >= 0 ? existingHostIdx : 0;
+        room.players = humans.map((p, i) => ({ ...p, host: i === hostIdx, hand: [], handCount: 0 }));
         io.to(roomId).emit("playersUpdated", publicPlayers(room));
         io.to(roomId).emit("roomState", { roomId, players: publicPlayers(room) });
     });
 
-    socket.on("removePlayer", ({ roomId, targetPlayerId }, callback) => {
+    socket.on("removePlayer", ({ roomId, targetPlayerId } = {}, callback) => {
         const room = rooms[roomId];
         if (!room) return callback?.({ success: false, message: "Room not found" });
         const requester = room.players.find(p => p.id === socket.id);
         if (!requester?.host) return callback?.({ success: false, message: "Only host can remove players" });
-        if (targetPlayerId === socket.id) return callback?.({ success: false, message: "Host cannot remove self" });
+        if (!targetPlayerId || targetPlayerId === socket.id) return callback?.({ success: false, message: "Host cannot remove self" });
         room.players = room.players.filter(p => p.id !== targetPlayerId);
         io.to(targetPlayerId).emit("removedFromRoom", { message: "You were removed from the room" });
+        io.sockets.sockets.get(targetPlayerId)?.leave(roomId);
         io.to(roomId).emit("playersUpdated", publicPlayers(room));
         io.to(roomId).emit("roomState", { roomId, players: publicPlayers(room) });
         callback?.({ success: true });
     });
 
-    socket.on("startGame", ({ roomId }) => {
+    socket.on("startGame", ({ roomId } = {}) => {
         const room = rooms[roomId];
-        if (!room) return;
+        if (!room || room.gameStarted) return;
         const requester = room.players.find(p => p.id === socket.id);
         if (!requester?.host) return;
 
+        if (room._deleteTimer) { clearTimeout(room._deleteTimer); room._deleteTimer = null; }
         resetRoomState(room);
         room.gameStarted = true;
         _humanWatchdogTokens[roomId] = {};
@@ -669,28 +709,31 @@ io.on("connection", (socket) => {
             player.hand = sortHandBySuitAndValue(deck.slice(i * 13, (i + 1) * 13));
             player.handCount = 13;
             if (player.hand.some(c => c.symbol === '♠' && c.label === 'A')) starterId = player.id;
-            if (!player.isBot) io.to(player.id).emit("yourCards", player.hand);
         });
 
         room.currentTurn = starterId || room.players[0].id;
 
+        // Emit gameStarted BEFORE yourCards so client resets state before receiving dealt hands
         io.to(roomId).emit("gameStarted", {
             currentTurn: room.currentTurn,
             players: publicPlayers(room)
+        });
+        room.players.forEach((player) => {
+            if (!player.isBot) io.to(player.id).emit("yourCards", player.hand);
         });
 
         giveTurnTo(roomId, room.currentTurn);
         startRoomWatchdogSweep(roomId);
     });
 
-    socket.on("requestMyCards", ({ roomId }) => {
+    socket.on("requestMyCards", ({ roomId } = {}) => {
         const room = rooms[roomId];
         if (!room) return;
         const player = room.players.find(p => p.id === socket.id);
         if (hasCards(player)) socket.emit("yourCards", player.hand);
     });
 
-    socket.on("playCard", ({ roomId, card }, callback) => {
+    socket.on("playCard", ({ roomId, card } = {}, callback) => {
         const room = rooms[roomId];
         if (!room || !room.gameStarted) return callback?.({ success: false, message: 'Game not active' });
         if (room.resolving || room.currentTurn !== socket.id) {
@@ -712,7 +755,7 @@ io.on("connection", (socket) => {
         callback?.({ success: true });
     });
 
-    socket.on("requestTurnCheck", ({ roomId }) => {
+    socket.on("requestTurnCheck", ({ roomId } = {}) => {
         const room = rooms[roomId];
         if (!room || !room.gameStarted) return;
         ensureTurnProgress(roomId, socket.id);
@@ -839,9 +882,15 @@ function startMatchInternal(roomId) {
 }
 
 function startBotEmojiChatter(roomId) {
-    const timer = setInterval(() => {
+    const room = rooms[roomId];
+    if (!room) return;
+    if (room._emojiInterval) clearInterval(room._emojiInterval);
+    room._emojiInterval = setInterval(() => {
         const r = rooms[roomId];
-        if (!r || !r.gameStarted) { clearInterval(timer); return; }
+        if (!r || !r.gameStarted) {
+            if (r?._emojiInterval) { clearInterval(r._emojiInterval); r._emojiInterval = null; }
+            return;
+        }
         if (Math.random() < 0.55) return;
         const bots = r.players.filter(p => p.isBot);
         if (!bots.length) return;
