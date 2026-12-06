@@ -250,12 +250,21 @@ function startRoomWatchdogSweep(roomId) {
 }
 
 // ───────────── WINNERS ─────────────
-function updateWinners(roomId) {
+function updateWinners(roomId, trickCards = []) {
     const room = rooms[roomId];
     if (!room) return;
 
+    // Rank players in exact chronological order they played their card in the trick
+    const playOrderIds = Array.isArray(trickCards)
+        ? trickCards.map(c => c?.playedBy).filter(Boolean)
+        : [];
+    const orderedPlayers = [
+        ...playOrderIds.map(id => room.players.find(p => p.id === id)).filter(Boolean),
+        ...room.players.filter(p => !playOrderIds.includes(p.id)),
+    ];
+
     let changed = false;
-    room.players.forEach(player => {
+    orderedPlayers.forEach(player => {
         if (player.hand.length === 0 && !isWinnerId(room, player.id)) {
             room.winners.push({ id: player.id, name: player.name, rank: room.winners.length + 1 });
             changed = true;
@@ -438,7 +447,7 @@ function handleMove(roomId, playerId, card) {
                 r.loadedPlayerId = loadedPlayerId;
                 r.lastRoundType = 'cut';
 
-                updateWinners(roomId);
+                updateWinners(roomId, trickCards);
                 if (!r.gameStarted) return;
 
                 const nextTurn = resolveValidTurn(r, loadedPlayerId, strikerId);
@@ -481,7 +490,7 @@ function handleMove(roomId, playerId, card) {
             r.loadedPlayerId = null;
             r.lastRoundType = 'normal';
 
-            updateWinners(roomId);
+            updateWinners(roomId, trickSnapshot);
             if (!r.gameStarted) return;
 
             const lastPlayedBy = trickSnapshot[trickSnapshot.length - 1]?.playedBy || playerId;
@@ -504,7 +513,7 @@ function handleMove(roomId, playerId, card) {
 
     // Pass turn within trick
     const nextTurnId = resolveValidTurn(room, getNextPlayer(room, playerId), playerId);
-    if (!nextTurnId) { updateWinners(roomId); return; }
+    if (!nextTurnId) { updateWinners(roomId, room.table); return; }
 
     giveTurnTo(roomId, nextTurnId);
     emitGameUpdate(roomId, room);
